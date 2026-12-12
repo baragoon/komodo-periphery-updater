@@ -6,13 +6,8 @@ set -euo pipefail
 # Monitors moghtech/komodo releases, downloads periphery binaries to remote
 # Linux hosts (amd64/arm64), restarts periphery systemd service.
 #
-# NOTE: when this script is launched by Komodo (post-deploy stage) it runs
-# inside the cgroup of the periphery service on the *local* host. Restarting
-# that service kills the script. To avoid this:
-#   - the restart is issued through a transient systemd timer
-#     (systemd-run --on-active), which lives in its own cgroup
-#   - the host this script runs on (detected via boot_id) is updated LAST,
-#     and its restart is delayed so the script can finish and record state
+# A local service restart can kill the Komodo stage before its result is
+# reported. Local changes are therefore left pending for a separate restart.
 ##############################################################################
 
 GITHUB_OWNER="${GITHUB_OWNER:-moghtech}"
@@ -24,11 +19,6 @@ STATE_FILE="${STATE_FILE:-${HOME}/.local/komodo/periphery-updater.last_tag}"
 PERIPHERY_BIN_PATH="${PERIPHERY_BIN_PATH:-/usr/local/bin/periphery}"
 PERIPHERY_SERVICE="${PERIPHERY_SERVICE:-periphery}"
 REMOTE_SUDO="${REMOTE_SUDO:-sudo}"
-# Seconds to wait before the detached service restart fires.
-# The local host gets a longer delay so Komodo can receive the stage result.
-RESTART_DELAY="${RESTART_DELAY:-3}"
-SELF_RESTART_DELAY="${SELF_RESTART_DELAY:-8}"
-
 ##############################################################################
 # Check for required commands and auto-install if missing
 ##############################################################################
@@ -122,22 +112,29 @@ fi
 
 mkdir -p "$(dirname "$STATE_FILE")"
 
-api_get() {
-  local url="$1"
+api_get() (
+  local url="$1" tmp
+  if ! tmp="$(mktemp)"; then
+    echo "Failed to create a temporary file for release metadata." >&2
+    return 1
+  fi
+  trap 'rm -f "$tmp"' EXIT
   if [[ -n "$GITHUB_TOKEN" ]]; then
-    curl -fsSL \
+    curl -fsSL --connect-timeout 15 --max-time 120 --retry 3 --retry-max-time 300 \
       -H "Accept: application/vnd.github+json" \
       -H "Authorization: Bearer ${GITHUB_TOKEN}" \
-      "$url"
+      -o "$tmp" "$url" || return 1
   else
-    curl -fsSL \
+    curl -fsSL --connect-timeout 15 --max-time 120 --retry 3 --retry-max-time 300 \
       -H "Accept: application/vnd.github+json" \
-      "$url"
+      -o "$tmp" "$url" || return 1
   fi
-}
+  cat "$tmp"
+)
 
-echo "Checking latest Komodo tag..."
-latest_tag="$(api_get "https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/tags?per_page=1" | jq -r '.[0].name')"
+echo "Checking latest Komodo release..."
+release_json="$(api_get "https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest")"
+latest_tag="$(echo "$release_json" | jq -r '.tag_name')"
 if [[ -z "$latest_tag" || "$latest_tag" == "null" ]]; then
   echo "Failed to resolve latest tag."
   exit 1
@@ -149,8 +146,6 @@ if [[ -f "$STATE_FILE" ]]; then
 fi
 
 echo "Latest tag: $latest_tag (previously: ${last_tag:-none})"
-
-release_json="$(api_get "https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/tags/${latest_tag}")"
 
 amd64_url="$(echo "$release_json" | jq -r '.assets[] | select(.name=="periphery-x86_64") | .browser_download_url')"
 arm64_url="$(echo "$release_json" | jq -r '.assets[] | select(.name=="periphery-aarch64") | .browser_download_url')"
@@ -175,20 +170,40 @@ sha256_stdin() {
   fi
 }
 
-asset_sha() {
-  local name="$1" url="$2" sha
-  sha="$(echo "$release_json" | jq -r --arg n "$name" '.assets[] | select(.name==$n) | .digest // empty' | sed 's/^sha256://')"
+asset_sha() (
+  local name="$1" url="$2" sha tmp
+  sha="$(echo "$release_json" | jq -r --arg n "$name" '.assets[] | select(.name==$n) | .digest // empty')"
   if [[ -z "$sha" ]]; then
-    sha="$(curl -fsSL "$url" | sha256_stdin || true)"
+    if ! tmp="$(mktemp)"; then
+      echo "Failed to create a temporary file for $name." >&2
+      return 1
+    fi
+    trap 'rm -f "$tmp"' EXIT
+    if ! curl -fsSL --connect-timeout 15 --max-time 120 --retry 3 --retry-max-time 300 -o "$tmp" "$url" ||
+        ! sha="$(sha256_stdin < "$tmp")"; then
+      echo "Failed to resolve digest for $name." >&2
+      return 1
+    fi
+  elif [[ "$sha" == sha256:* ]]; then
+    sha="${sha#sha256:}"
+  else
+    echo "Unsupported digest for $name." >&2
+    return 1
   fi
+  if [[ ! "$sha" =~ ^[[:xdigit:]]{64}$ ]]; then
+    echo "Invalid SHA-256 digest for $name." >&2
+    return 1
+  fi
+  sha="$(printf '%s' "$sha" | tr '[:upper:]' '[:lower:]')"
   echo "$sha"
-}
+)
 
-amd64_sha="$(asset_sha periphery-x86_64 "$amd64_url")"
-arm64_sha="$(asset_sha periphery-aarch64 "$arm64_url")"
+amd64_sha=""
+arm64_sha=""
 
 all_ok=1
 updated=0
+pending=0
 deferred_hosts=()
 local_boot_id="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
 
@@ -211,7 +226,7 @@ remote_priv() {
 ##############################################################################
 # process_host <host-entry> <pass>
 #   pass 1: normal hosts; the host we are running on is deferred
-#   pass 2: deferred (local) host, detached delayed restart
+#   pass 2: deferred (local) host, restart left pending
 # Never returns non-zero; failures set all_ok=0.
 ##############################################################################
 process_host() {
@@ -234,7 +249,7 @@ process_host() {
       ssh_password="${remainder#*:}"
       if [[ "$first_part" =~ ^[0-9]+$ ]]; then
         ssh_port="$first_part"
-      else
+      elif [[ -n "$first_part" ]]; then
         # first_part is actually a password (no port specified)
         ssh_password="$first_part"
       fi
@@ -253,16 +268,31 @@ process_host() {
     ssh_opts="$ssh_opts -p $ssh_port"
   fi
 
-  # Detect whether this host is the machine we are running on
+  # A shared boot ID may also identify a separate container on this kernel.
   local is_self=0
-  local remote_boot_id
-  remote_boot_id="$(ssh $ssh_opts "$ssh_host" 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null || true)"
+  local remote_boot_id ssh_status
+  if remote_boot_id="$(ssh $ssh_opts "$ssh_host" 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null)"; then
+    :
+  else
+    ssh_status=$?
+    if [[ $ssh_status -eq 255 ]]; then
+      echo "Could not connect to host $ssh_host; skipping."
+      return 0
+    fi
+    remote_boot_id=""
+  fi
+  local boot_id_pattern='^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$'
+  if [[ ! "$local_boot_id" =~ $boot_id_pattern || ! "$remote_boot_id" =~ $boot_id_pattern ]]; then
+    echo "Could not determine whether $ssh_host is local; refusing an unsafe update."
+    all_ok=0
+    return 0
+  fi
   if [[ -n "$local_boot_id" && "$remote_boot_id" == "$local_boot_id" ]]; then
     is_self=1
   fi
 
   if [[ $is_self -eq 1 && "$pass" == "1" ]]; then
-    echo "---- Host: $ssh_host is the local host; deferring to the end ----"
+    echo "---- Host: $ssh_host shares the local boot ID; deferring to the end ----"
     deferred_hosts+=("$host")
     return 0
   fi
@@ -279,7 +309,23 @@ process_host() {
 
   # Check if user is root or has passwordless sudo
   local remote_user_check
-  remote_user_check="$(ssh $ssh_opts "$ssh_host" 'id -u' 2>/dev/null || true)"
+  if remote_user_check="$(ssh $ssh_opts "$ssh_host" 'id -u' 2>/dev/null)"; then
+    :
+  else
+    ssh_status=$?
+    if [[ $ssh_status -eq 255 ]]; then
+      echo "Could not connect to host $ssh_host; skipping."
+    else
+      echo "Could not determine user on host $ssh_host."
+      all_ok=0
+    fi
+    return 0
+  fi
+  if [[ ! "$remote_user_check" =~ ^[0-9]+$ ]]; then
+    echo "Could not determine user on host $ssh_host."
+    all_ok=0
+    return 0
+  fi
   local is_root=0
   if [[ "$remote_user_check" == "0" ]]; then
     is_root=1
@@ -287,26 +333,57 @@ process_host() {
 
   # If not root, check if sudo works without password or if password is provided
   if [[ $is_root -eq 0 && -z "$ssh_password" ]]; then
-    if ! (ssh $ssh_opts "$ssh_host" 'sudo -n true' 2>/dev/null); then
-      echo "sudo requires password; provide it in PERIPHERY_HOSTS as user@host:password or user@host:port:password"
-      all_ok=0
+    if ssh $ssh_opts "$ssh_host" "$REMOTE_SUDO -n true" 2>/dev/null; then
+      :
+    else
+      ssh_status=$?
+      if [[ $ssh_status -eq 255 ]]; then
+        echo "Could not connect to host $ssh_host; skipping."
+      else
+        echo "sudo requires password; provide it in PERIPHERY_HOSTS as user@host:password or user@host:port:password"
+        all_ok=0
+      fi
       return 0
     fi
   fi
 
   local remote_arch
-  remote_arch="$(ssh $ssh_opts "$ssh_host" 'uname -m' 2>/dev/null || true)"
-
+  if remote_arch="$(ssh $ssh_opts "$ssh_host" 'uname -m' 2>/dev/null)"; then
+    :
+  else
+    ssh_status=$?
+    if [[ $ssh_status -eq 255 ]]; then
+      echo "Could not connect to host $ssh_host; skipping."
+    else
+      echo "Could not probe host $ssh_host."
+      all_ok=0
+    fi
+    return 0
+  fi
   if [[ -z "$remote_arch" ]]; then
-    echo "Could not probe host $host"
+    echo "Could not probe host $ssh_host."
     all_ok=0
     return 0
   fi
 
   local asset_url expected_sha
   case "$remote_arch" in
-    x86_64|amd64) asset_url="$amd64_url"; expected_sha="$amd64_sha" ;;
-    aarch64|arm64) asset_url="$arm64_url"; expected_sha="$arm64_sha" ;;
+    x86_64|amd64)
+      asset_url="$amd64_url"
+      if [[ -z "$amd64_sha" ]] && ! amd64_sha="$(asset_sha periphery-x86_64 "$amd64_url")"; then
+        all_ok=0
+        return 0
+      fi
+      expected_sha="$amd64_sha"
+      ;;
+    aarch64|arm64)
+      asset_url="$arm64_url"
+      if [[ -z "$arm64_sha" ]] && ! arm64_sha="$(asset_sha periphery-aarch64 "$arm64_url")"; then
+        all_ok=0
+        return 0
+      fi
+      expected_sha="$arm64_sha"
+      ;;
     *)
       echo "Unsupported arch: $remote_arch"
       all_ok=0
@@ -314,81 +391,103 @@ process_host() {
       ;;
   esac
 
-  echo "Arch: $remote_arch; checking version..."
+  echo "Arch: $remote_arch; checking binary and service..."
 
-  # Check current version on remote host
-  local remote_version
-  remote_version="$(ssh $ssh_opts "$ssh_host" "$PERIPHERY_BIN_PATH --version 2>/dev/null || true" | grep -oE 'v?[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?' | head -1 || echo "unknown")"
-
-  # 1) Is the installed binary the release binary? Compare sha256 (reliable);
-  #    fall back to the --version string only if no hash is available.
-  local binary_ok=0 remote_sha=""
-  if [[ -n "$expected_sha" ]]; then
-    remote_sha="$(ssh $ssh_opts "$ssh_host" "sha256sum '$PERIPHERY_BIN_PATH' 2>/dev/null || shasum -a 256 '$PERIPHERY_BIN_PATH' 2>/dev/null" | awk '{print $1}' || true)"
+  local binary_ok=0 remote_sha="" binary_arg service_arg
+  binary_arg="$(printf '%q' "$PERIPHERY_BIN_PATH")"
+  service_arg="$(printf '%q' "$PERIPHERY_SERVICE")"
+  if remote_sha="$(ssh $ssh_opts "$ssh_host" "sha256sum $binary_arg 2>/dev/null || shasum -a 256 $binary_arg 2>/dev/null")"; then
+    remote_sha="${remote_sha%% *}"
     [[ "$remote_sha" == "$expected_sha" ]] && binary_ok=1
-  elif [[ "${remote_version#v}" == "${latest_tag#v}" ]]; then
-    binary_ok=1
+  else
+    ssh_status=$?
+    if [[ $ssh_status -eq 255 ]]; then
+      echo "Could not connect to host $ssh_host; skipping."
+      return 0
+    fi
   fi
 
-  # 2) Which version is the service actually running? Read the startup log
-  #    line ("Komodo Periphery version: vX.Y.Z") with sudo for non-root users;
-  #    falls back to journalctl.
-  local running_version
-  running_version="$(remote_priv "$ssh_opts" "$ssh_host" "$is_root" "$ssh_password" \
-    "systemctl status '$PERIPHERY_SERVICE' -n 1000 --no-pager 2>/dev/null" \
-    | grep 'Komodo Periphery version' | tail -1 | awk '{print $NF}' || true)"
-  if [[ -z "$running_version" ]]; then
-    running_version="$(remote_priv "$ssh_opts" "$ssh_host" "$is_root" "$ssh_password" \
-      "journalctl -u '$PERIPHERY_SERVICE' -o cat -n 2000 --no-pager 2>/dev/null" \
-      | grep 'Komodo Periphery version' | tail -1 | awk '{print $NF}' || true)"
+  local active=0 live_sha="" main_pid=""
+  if remote_priv "$ssh_opts" "$ssh_host" "$is_root" "$ssh_password" \
+      "systemctl is-active --quiet $service_arg" 2>/dev/null; then
+    active=1
+  else
+    ssh_status=$?
+    if [[ $ssh_status -eq 255 ]]; then
+      echo "Could not connect to host $ssh_host; skipping."
+      return 0
+    fi
+  fi
+  if [[ $active -eq 1 && $binary_ok -eq 1 ]]; then
+    if main_pid="$(remote_priv "$ssh_opts" "$ssh_host" "$is_root" "$ssh_password" \
+        "systemctl show $service_arg --property MainPID --value" 2>/dev/null)"; then
+      if [[ "$main_pid" =~ ^[0-9]+$ && "$main_pid" != "0" ]]; then
+        if live_sha="$(remote_priv "$ssh_opts" "$ssh_host" "$is_root" "$ssh_password" \
+            "sha256sum /proc/$main_pid/exe 2>/dev/null")"; then
+          live_sha="${live_sha%% *}"
+        else
+          ssh_status=$?
+          if [[ $ssh_status -eq 255 ]]; then
+            echo "Could not connect to host $ssh_host; skipping."
+            return 0
+          fi
+          if live_sha="$(remote_priv "$ssh_opts" "$ssh_host" "$is_root" "$ssh_password" \
+              "shasum -a 256 /proc/$main_pid/exe 2>/dev/null")"; then
+            live_sha="${live_sha%% *}"
+          else
+            ssh_status=$?
+            if [[ $ssh_status -eq 255 ]]; then
+              echo "Could not connect to host $ssh_host; skipping."
+              return 0
+            fi
+          fi
+        fi
+      fi
+    else
+      ssh_status=$?
+      if [[ $ssh_status -eq 255 ]]; then
+        echo "Could not connect to host $ssh_host; skipping."
+        return 0
+      fi
+    fi
   fi
 
   local restart_only=0
-  if [[ $binary_ok -eq 1 ]]; then
-    if [[ -z "$running_version" ]]; then
-      echo "Already up-to-date (binary matches $latest_tag; running version unknown), skipping."
-      return 0
-    elif [[ "${running_version#v}" == "${latest_tag#v}" ]]; then
-      echo "Already up-to-date (binary matches, running $running_version), skipping."
-      return 0
-    fi
-    echo "Binary is current but service is running ${running_version}; restarting only..."
+  if [[ $binary_ok -eq 1 && $active -eq 1 && "$live_sha" == "$expected_sha" ]]; then
+    echo "Already up-to-date (installed and running binary match $latest_tag), skipping."
+    return 0
+  elif [[ $binary_ok -eq 1 ]]; then
+    echo "Binary is current but the running service is inactive or unverified; restarting only..."
     restart_only=1
   else
-    echo "Binary differs from release $latest_tag (reported version: ${remote_version:-unknown}, running: ${running_version:-unknown}); updating..."
+    echo "Binary differs from release $latest_tag; updating..."
   fi
 
-  local delay="$RESTART_DELAY"
-  [[ $is_self -eq 1 ]] && delay="$SELF_RESTART_DELAY"
-
-  if ssh $ssh_opts "$ssh_host" \
-      URL="$(printf '%q' "$asset_url")" \
-      BIN="$(printf '%q' "$PERIPHERY_BIN_PATH")" \
-      SERVICE="$(printf '%q' "$PERIPHERY_SERVICE")" \
-      SUDO_CMD="$(printf '%q' "$REMOTE_SUDO")" \
-      SUDO_PASSWORD="$(printf '%q' "$ssh_password")" \
-      IS_ROOT="$is_root" \
-      IS_SELF="$is_self" \
-      RESTART_ONLY="$restart_only" \
-      DELAY="$delay" \
-      'bash -s' <<'EOF'
+  if { printf '%s\n' "$ssh_password"; cat <<'EOF'
 set -euo pipefail
 tmp=""
 trap 'if [[ -n "$tmp" ]]; then rm -f "$tmp"; fi' EXIT
 if [[ "$RESTART_ONLY" != "1" ]]; then
   tmp="$(mktemp)"
-  curl -fsSL --retry 3 --connect-timeout 15 "$URL" -o "$tmp"
-  chmod +x "$tmp"
+  curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 --retry-max-time 300 "$URL" -o "$tmp"
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual_sha="$(sha256sum "$tmp")"
+  else
+    actual_sha="$(shasum -a 256 "$tmp")"
+  fi
+  if [[ "${actual_sha%% *}" != "$EXPECTED_SHA" ]]; then
+    echo "Downloaded binary digest mismatch." >&2
+    exit 1
+  fi
 fi
 
-# Run a command with the right privileges
 run() {
   if [[ "$IS_ROOT" == "1" ]]; then
     "$@"
   elif [[ -n "${SUDO_PASSWORD:-}" ]]; then
-    echo "$SUDO_PASSWORD" | $SUDO_CMD -S "$@"
+    printf '%s\n' "$SUDO_PASSWORD" | "$SUDO_CMD" -S -p '' "$@"
   else
-    $SUDO_CMD "$@"
+    "$SUDO_CMD" -n "$@"
   fi
 }
 
@@ -396,22 +495,38 @@ if [[ "$RESTART_ONLY" != "1" ]]; then
   run install -m 0755 "$tmp" "$BIN"
 fi
 
-if [[ "$IS_SELF" == "1" ]]; then
-  # This host runs the script inside the periphery cgroup: restart through a
-  # transient systemd timer so it happens in its own cgroup and cannot kill
-  # this session (or the Komodo stage). It fires after the script has exited,
-  # so it can only be verified on the next run.
-  run systemd-run --quiet --collect --on-active="${DELAY}s" systemctl restart "$SERVICE"
-else
-  # Other hosts: a plain restart is safe and needs no systemd-run.
+if [[ "$IS_SELF" != "1" ]]; then
   run systemctl restart "$SERVICE"
   sleep 2
   systemctl is-active --quiet "$SERVICE"
+  pid="$(systemctl show "$SERVICE" --property MainPID --value)"
+  [[ "$pid" =~ ^[0-9]+$ && "$pid" != "0" ]]
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual_sha="$(run sha256sum "/proc/$pid/exe")"
+  else
+    actual_sha="$(run shasum -a 256 "/proc/$pid/exe")"
+  fi
+  [[ "${actual_sha%% *}" == "$EXPECTED_SHA" ]]
 fi
 EOF
+  } | ssh $ssh_opts "$ssh_host" \
+      URL="$(printf '%q' "$asset_url")" \
+      BIN="$(printf '%q' "$PERIPHERY_BIN_PATH")" \
+      SERVICE="$(printf '%q' "$PERIPHERY_SERVICE")" \
+      SUDO_CMD="$(printf '%q' "$REMOTE_SUDO")" \
+      EXPECTED_SHA="$expected_sha" \
+      IS_ROOT="$is_root" \
+      IS_SELF="$is_self" \
+      RESTART_ONLY="$restart_only" \
+      "bash -c $(printf '%q' 'IFS= read -r SUDO_PASSWORD; export SUDO_PASSWORD; exec bash -s')"
   then
-    echo "✓ Updated on $ssh_host"
-    updated=$((updated + 1))
+    if [[ $is_self -eq 1 ]]; then
+      echo "Restart pending on $ssh_host; restart $PERIPHERY_SERVICE after this stage has completed."
+      pending=$((pending + 1))
+    else
+      echo "✓ Updated on $ssh_host"
+      updated=$((updated + 1))
+    fi
   else
     echo "✗ Update failed on $ssh_host"
     all_ok=0
@@ -419,22 +534,25 @@ EOF
   return 0
 }
 
-for host in $PERIPHERY_HOSTS; do
+IFS=$' \t\n' read -r -d '' -a hosts <<< "$PERIPHERY_HOSTS" || true
+for host in "${hosts[@]+"${hosts[@]}"}"; do
   process_host "$host" 1
 done
 
 for host in "${deferred_hosts[@]+"${deferred_hosts[@]}"}"; do
-  # Record state before the local restart fires: it happens a few seconds
-  # after this script exits, so nothing can be written afterwards.
   process_host "$host" 2
 done
 
 echo ""
-echo "Summary: updated=$updated"
+echo "Summary: updated=$updated pending=$pending"
 
 if [[ "$all_ok" -eq 1 ]]; then
-  echo "$latest_tag" > "$STATE_FILE"
-  echo "✓ Success. Recorded: $latest_tag"
+  if [[ "$pending" -eq 0 ]]; then
+    echo "$latest_tag" > "$STATE_FILE"
+    echo "✓ Success. Recorded: $latest_tag"
+  else
+    echo "Restart pending; state not updated (will verify next run)."
+  fi
   exit 0
 fi
 

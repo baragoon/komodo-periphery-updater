@@ -4,15 +4,15 @@ Automatically checks for new Komodo releases and updates periphery binaries on r
 
 ## Features
 
-- Monitors [moghtech/komodo](https://github.com/moghtech/komodo/tags) for new releases
+- Monitors [moghtech/komodo](https://github.com/moghtech/komodo/releases) for published stable releases
 - Downloads and deploys periphery binaries to remote hosts
 - Supports Linux `x86_64` (amd64) and `aarch64` (arm64) architectures
 - Supports Synology DSM hosts (treated like standard Linux)
 - Auto-installs missing dependencies (`bash`, `curl`, `jq`, `ssh`)
-- Checks current version on each host before updating
+- Checks the installed and running binary digests before updating
 - Skips hosts already running the latest version
-- Restarts periphery systemd service after update
-- Tracks last deployed version to avoid redundant checks
+- Restarts remote periphery services after update
+- Records the last fully verified release
 
 ## Usage
 
@@ -59,6 +59,21 @@ export GITHUB_TOKEN="ghp_your_token_here"
 ### As Komodo Post-Deploy Script
 
 Configure in Komodo Core to run after deployments.
+
+### Exit status
+
+Hosts that cannot be reached over SSH are skipped and checked again on the
+next run. They do not cause a nonzero exit status, even if the latest tag is
+recorded. Update failures and other errors still cause a nonzero exit status.
+
+If the updater changes its own host, it leaves the restart pending rather than
+restarting the service that may be running the Komodo stage. After the stage
+completes, restart that host's periphery service separately, then run the
+updater again to verify it and record the release. Pending restarts do not
+cause a nonzero exit status. If either boot ID cannot be read, the updater
+refuses the host rather than risk restarting the local service.
+Each target sharing the updater's boot ID is processed separately and treated
+as local, including containers with independent services on the same kernel.
 
 ## Configuration
 
@@ -123,8 +138,13 @@ Configure on remote hosts:
 sudo echo "username ALL=(ALL) NOPASSWD: ALL" | sudo tee /etc/sudoers.d/periphery-updater
 
 # Or more restrictive (recommended)
-echo "username ALL=(ALL) NOPASSWD: /usr/bin/install, /bin/systemctl" | sudo tee /etc/sudoers.d/periphery-updater
+echo "username ALL=(ALL) NOPASSWD: /usr/bin/true, /usr/bin/install, /bin/systemctl, /usr/bin/sha256sum /proc/*/exe, /usr/bin/shasum -a 256 /proc/*/exe" | sudo tee /etc/sudoers.d/periphery-updater
 ```
+
+Adjust command paths for the remote host and include the available hash tool.
+Reading a root-owned service's `/proc/<pid>/exe` requires root privileges.
+The install and systemctl permissions above are powerful and are not a security
+boundary for untrusted users.
 
 Then run without `REMOTE_SUDO_PASSWORD`:
 
@@ -238,7 +258,8 @@ ssh user@host1 '/usr/local/bin/periphery --version'
 
 ### Skip version check (force update)
 
-The script checks `periphery --version` on each host and skips updates if already current. To force an update, manually remove the binary or modify the version output.
+The script compares the installed and running binaries with the release digest.
+To force an update, manually remove the installed binary.
 
 ## License
 

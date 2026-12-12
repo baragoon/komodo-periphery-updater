@@ -420,7 +420,9 @@ process_host() {
   fi
   if [[ $active -eq 1 && $binary_ok -eq 1 ]]; then
     if main_pid="$(remote_priv "$ssh_opts" "$ssh_host" "$is_root" "$ssh_password" \
-        "systemctl show $service_arg --property MainPID --value" 2>/dev/null)"; then
+        "systemctl show $service_arg --property MainPID" 2>/dev/null)" &&
+        [[ "$main_pid" == MainPID=* ]]; then
+      main_pid="${main_pid#MainPID=}"
       if [[ "$main_pid" =~ ^[0-9]+$ && "$main_pid" != "0" ]]; then
         if live_sha="$(remote_priv "$ssh_opts" "$ssh_host" "$is_root" "$ssh_password" \
             "sha256sum /proc/$main_pid/exe 2>/dev/null")"; then
@@ -499,7 +501,9 @@ if [[ "$IS_SELF" != "1" ]]; then
   run systemctl restart "$SERVICE"
   sleep 2
   systemctl is-active --quiet "$SERVICE"
-  pid="$(systemctl show "$SERVICE" --property MainPID --value)"
+  pid="$(systemctl show "$SERVICE" --property MainPID)"
+  [[ "$pid" == MainPID=* ]]
+  pid="${pid#MainPID=}"
   [[ "$pid" =~ ^[0-9]+$ && "$pid" != "0" ]]
   if command -v sha256sum >/dev/null 2>&1; then
     actual_sha="$(run sha256sum "/proc/$pid/exe")"

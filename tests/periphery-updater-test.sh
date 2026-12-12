@@ -109,7 +109,8 @@ case "$1" in
     ;;
   *'systemctl show '*)
     [[ "$host" != *offline-pid ]] || exit 255
-    echo 123
+    [[ "$1" != *--value* ]] || { echo "systemctl: unrecognized option '--value'" >&2; exit 1; }
+    case "$host" in *bad-initial-pid*) echo MainPID=invalid ;; *) echo MainPID=123 ;; esac
     ;;
   *'sha256sum /proc/123/exe'*)
     [[ "$host" != *offline-live ]] || exit 255
@@ -181,7 +182,10 @@ case "$1" in
     [[ "$MOCK_HOST" != *update-failure ]]
     ;;
   is-active) [[ "$MOCK_HOST" != *restart-inactive ]] ;;
-  show) echo 123 ;;
+  show)
+    [[ "$*" != *--value* ]] || { echo "systemctl: unrecognized option '--value'" >&2; exit 1; }
+    case "$MOCK_HOST" in *bad-post-pid*) echo MainPID=0 ;; *) echo MainPID=123 ;; esac
+    ;;
   *) exit 1 ;;
 esac
 EOF
@@ -277,6 +281,13 @@ run_case "restricted sudo fallback digest" "user@restricted-shasum-only" 0 "Alre
 grep -q 'sudo -n shasum -a 256 /proc/123/exe' "$test_dir/ssh.log" || { echo "FAIL: fallback digest did not use sudo"; exit 1; }
 run_case "restricted sudo post-restart digest" "user@restricted-needs-update" 0 "Updated on user@restricted-needs-update" v1.2.3
 grep -q '^sha256sum /proc/123/exe$' "$test_dir/sudo-commands.log" || { echo "FAIL: post-restart digest did not use sudo"; exit 1; }
+run_case "DSM systemd reports current service" "user@dsm:secret-password" 0 "Already up-to-date" v1.2.3
+[[ ! -e "$test_dir/systemctl.log" ]] || { echo "FAIL: current DSM service was restarted"; exit 1; }
+run_case "DSM systemd verifies restart" "user@dsm-needs-update:secret-password" 0 "Updated on user@dsm-needs-update" v1.2.3
+grep -q '^user@dsm-needs-update$' "$test_dir/post-restart-hash.log" || { echo "FAIL: DSM running binary was not verified"; exit 1; }
+run_case "invalid initial PID" "root@bad-initial-pid" 0 "Updated on root@bad-initial-pid" v1.2.3
+run_case "invalid PID after restart" "root@needs-update-bad-post-pid" 1 "Update failed on root@needs-update-bad-post-pid" absent
+[[ ! -e "$test_dir/post-restart-hash.log" ]] || { echo "FAIL: invalid PID was hashed"; exit 1; }
 MISSING_DIGEST=1 run_case "digest fallback" "root@needs-update" 0 "Updated on root@needs-update" v1.2.3
 if [[ "$(grep -cF -- 'https://example.com/amd64' "$test_dir/curl.log")" != 2 ]]; then
   echo "FAIL: digest fallback download not exercised"
